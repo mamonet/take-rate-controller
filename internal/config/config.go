@@ -1,9 +1,16 @@
 // internal/config/config.go
+//
+// Adds hot reload. A reload must never tear a concurrent read: a decision that
+// picked up the new MinBps but the old MaxBps could clamp into an interval that
+// was never configured. So the whole Config is replaced as one immutable value
+// behind an atomic.Pointer, never mutated field by field. A reader loads the
+// pointer once and holds a consistent snapshot for the life of its decision.
 
 package config
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/mamonet/take-rate-controller/internal/money"
 )
@@ -24,7 +31,8 @@ type Segment struct {
 	FallbackBps money.BasisPoints `json:"fallback_bps"`
 }
 
-// Config is the full in-memory policy set, keyed by segment name.
+// Config is an immutable policy set keyed by segment name. Treat a *Config
+// obtained from a Store as read-only; reloads publish a new one.
 type Config struct {
 	Segments map[string]Segment `json:"segments"`
 }
@@ -67,5 +75,37 @@ func (s Segment) validate() error {
 	if s.MaxBps > money.BpsScale {
 		return fmt.Errorf("max %d exceeds 100%%", s.MaxBps)
 	}
+	return nil
+}
+
+// Store holds the live Config and swaps it atomically on reload.
+type Store struct {
+	cur atomic.Pointer[Config]
+}
+
+// NewStore validates cfg and returns a Store holding it.
+func NewStore(cfg *Config) (*Store, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	s := &Store{}
+	s.cur.Store(cfg)
+	return s, nil
+}
+
+// Load returns the current Config. Lock-free and safe from any goroutine.
+// Hold the returned pointer for the whole decision so the policy cannot change
+// underneath it mid-way.
+func (s *Store) Load() *Config {
+	return s.cur.Load()
+}
+
+// Reload validates and publishes a replacement Config. On error the previous
+// Config stays live, so a bad reload degrades to stale rather than broken.
+func (s *Store) Reload(cfg *Config) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config: reload rejected: %w", err)
+	}
+	s.cur.Store(cfg)
 	return nil
 }
