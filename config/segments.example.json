@@ -1,0 +1,41 @@
+{
+  "_comment": "Example segment config. Keys match internal/config.Segment. Amounts are integer minor units (cents); rates are basis points (10000 bps = 100%). zero_threshold: amount after tax at or below which commission is zero and the transaction is marked protected. min_bps/max_bps hard-bound every decision after modulation. target_bps is what the controller drives the running effective rate toward. fallback_bps is returned, clamped, when the decision path times out or fails. Copy to config/segments.json and edit; the real file is not committed.",
+  "segments": {
+    "rides-urban": {
+      "_comment": "Short urban rides. High volume, thin margins, aggressive protection on very short trips.",
+      "name": "rides-urban",
+      "zero_threshold": 500,
+      "min_bps": 500,
+      "max_bps": 3000,
+      "target_bps": 2000,
+      "fallback_bps": 2000
+    },
+    "delivery-food": {
+      "_comment": "Food delivery. Lower target, tighter band, courier payout is the binding constraint.",
+      "name": "delivery-food",
+      "zero_threshold": 800,
+      "min_bps": 800,
+      "max_bps": 2500,
+      "target_bps": 1500,
+      "fallback_bps": 1500
+    },
+    "services-home": {
+      "_comment": "Home services. Large infrequent jobs, wide band because job value varies by an order of magnitude.",
+      "name": "services-home",
+      "zero_threshold": 2000,
+      "min_bps": 300,
+      "max_bps": 2200,
+      "target_bps": 1200,
+      "fallback_bps": 1200
+    },
+    "freight-longhaul": {
+      "_comment": "Long-haul freight. Low rate on high amounts; max is deliberately close to target.",
+      "name": "freight-longhaul",
+      "zero_threshold": 10000,
+      "min_bps": 200,
+      "max_bps": 1000,
+      "target_bps": 800,
+      "fallback_bps": 800
+    }
+  }
+}
