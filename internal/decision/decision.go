@@ -2,6 +2,12 @@
 //
 // Orchestrates one decision: validate -> controller -> modulate -> clamp ->
 // money split.
+//
+// v2 adds the zero-commission threshold. Below a segment's ZeroThreshold the
+// transaction is too small for a commission to be worth taking, so the rate is
+// zero and the decision is marked protected. This short-circuits before the
+// controller, and protected transactions are deliberately not fed back into
+// the controller's saturation state: they are policy, not a control outcome.
 
 package decision
 
@@ -55,6 +61,24 @@ func (e *Engine) Decide(req Request) (Decision, error) {
 	seg, ok := e.cfg.Load().Segment(req.Segment)
 	if !ok {
 		return Decision{}, fmt.Errorf("decision: unknown segment %q", req.Segment)
+	}
+
+	// Protected: too small to charge on. Zero rate, full payout.
+	if req.AmountAfterTax <= seg.ZeroThreshold {
+		return Decision{
+			ID:             req.ID,
+			Segment:        req.Segment,
+			AmountAfterTax: req.AmountAfterTax,
+			Bps:            0,
+			Commission:     0,
+			Payout:         req.AmountAfterTax,
+			Reason: Reason{
+				BaseBps:   seg.TargetBps,
+				FinalBps:  0,
+				Protected: true,
+				Note:      "amount at or below segment zero threshold",
+			},
+		}, nil
 	}
 
 	base := seg.TargetBps
