@@ -3,11 +3,30 @@
 // HTTP surface: POST /decide, POST /complete, GET /healthz, GET /config,
 // GET /aggregate.
 //
-// v2 adds the two read endpoints an operator needs when a rate looks wrong.
-// Without them the only way to answer "what policy is live right now" is to
-// read the file the process loaded at some point in the past, which is a guess.
-// /config returns the live snapshot, /aggregate returns what the controller is
-// actually steering against.
+// FIX (v2 defect): /decide had no deadline of its own. The decision path is
+// arithmetic and normally returns in microseconds, but it is not unconditionally
+// fast: Adjust takes a per-segment mutex, Complete holds the writer lock while
+// it copies the snapshot, and a burst of completions on a hot segment can park
+// a decision behind them. Under that stall the handler had no upper bound. It
+// would run past the caller's own deadline, the caller would give up, and the
+// work would be thrown away - the caller got nothing, and we could not even say
+// which rate we would have quoted.
+//
+// Fix: /decide runs under a bounded context. If the deadline expires the
+// handler stops waiting and returns the segment's fallback rate, clamped, with
+// 200 and the fallback flag set, then logs that it fired.
+//
+// Availability of a valid decision beats optimality of one. A fallback rate is
+// inside the segment's configured bounds and balances exactly; it is simply not
+// the rate the controller would have chosen. That is a small, bounded revenue
+// difference on a small fraction of requests. Returning nothing, or an error the
+// caller has to invent a rate for, is unbounded: it either blocks the
+// transaction or pushes the pricing decision into a caller with no policy, no
+// audit trail, and no clamp.
+//
+// Fallback rate is watched, not ignored. A rising fallback share means the
+// decision path is stalling and is an operational alarm, but it degrades the
+// price, never the availability.
 //
 // Wire format is integer minor units and basis points throughout. No amount
 // crosses this boundary as a float.
@@ -15,6 +34,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -32,6 +52,11 @@ import (
 
 const maxBody = 64 << 10
 
+// DefaultDecideTimeout bounds a single decision. Generous relative to the
+// arithmetic, tight relative to any realistic caller deadline: the point is to
+// catch a stall, not to police normal work.
+const DefaultDecideTimeout = 25 * time.Millisecond
+
 // Completer is the narrow aggregate seam the decision path needs.
 type Completer interface {
 	Complete(segment string, commission, amountAfterTax money.Minor)
@@ -44,18 +69,31 @@ type Reporter interface {
 
 // Server holds the API dependencies.
 type Server struct {
-	engine *decision.Engine
-	cfg    *config.Store
-	agg    Completer
-	report Reporter
-	audit  *auditlog.Logger
-	log    *slog.Logger
+	engine        *decision.Engine
+	cfg           *config.Store
+	agg           Completer
+	report        Reporter
+	audit         *auditlog.Logger
+	log           *slog.Logger
+	decideTimeout time.Duration
 }
 
 // New wires a Server. report may be nil, in which case /aggregate reports empty.
 func New(e *decision.Engine, cfg *config.Store, agg Completer, report Reporter, audit *auditlog.Logger, log *slog.Logger) *Server {
-	return &Server{engine: e, cfg: cfg, agg: agg, report: report, audit: audit, log: log}
+	return &Server{
+		engine:        e,
+		cfg:           cfg,
+		agg:           agg,
+		report:        report,
+		audit:         audit,
+		log:           log,
+		decideTimeout: DefaultDecideTimeout,
+	}
 }
+
+// SetDecideTimeout overrides the per-decision deadline. Zero or negative
+// disables the bound, which is only sensible in a simulation.
+func (s *Server) SetDecideTimeout(d time.Duration) { s.decideTimeout = d }
 
 // Routes returns the mux for this API.
 func (s *Server) Routes() *http.ServeMux {
@@ -98,6 +136,7 @@ type decideResponse struct {
 func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	var in decideRequest
 	if err := decodeJSON(r, &in); err != nil {
+		// The only case with no decision: we do not know what was asked.
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -107,13 +146,87 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	d, derr := s.engine.Decide(in.toRequest())
-	if derr != nil {
-		s.log.Warn("decision fell back", "segment", in.Segment, "id", in.ID, "err", derr)
+	d, timedOut := s.decideBounded(r.Context(), in)
+
+	if timedOut {
+		s.log.Warn("decide timed out, fallback returned",
+			"segment", in.Segment,
+			"id", in.ID,
+			"timeout", s.decideTimeout,
+			"final_bps", d.Bps,
+		)
 	}
 
 	s.record(in, d, start)
 	writeJSON(w, http.StatusOK, toResponse(d))
+}
+
+// decideBounded runs the decision under a deadline and returns the fallback if
+// it expires. It always returns a usable Decision.
+//
+// The engine call runs on its own goroutine so a stalled decision cannot pin
+// the handler. That goroutine is not cancelled: it is blocked on a mutex, not
+// on I/O, so it will finish shortly and exit on its own. The buffered channel
+// means it never blocks on a send nobody is waiting for.
+func (s *Server) decideBounded(parent context.Context, in decideRequest) (decision.Decision, bool) {
+	req := in.toRequest()
+
+	if s.decideTimeout <= 0 {
+		d, err := s.engine.Decide(req)
+		s.logEngineErr(in, err)
+		return d, false
+	}
+
+	ctx, cancel := context.WithTimeout(parent, s.decideTimeout)
+	defer cancel()
+
+	type result struct {
+		d   decision.Decision
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		d, err := s.engine.Decide(req)
+		ch <- result{d, err}
+	}()
+
+	select {
+	case res := <-ch:
+		s.logEngineErr(in, res.err)
+		return res.d, false
+	case <-ctx.Done():
+		return s.timeoutFallback(req), true
+	}
+}
+
+// timeoutFallback builds the deterministic fallback decision for a request
+// whose normal path did not finish in time.
+func (s *Server) timeoutFallback(req decision.Request) decision.Decision {
+	seg, ok := s.cfg.Load().Segment(req.Segment)
+	if !ok {
+		// Validated segments are checked before we get here, but if the config
+		// was reloaded mid-flight and the segment is gone, charge nothing.
+		// Zero commission with full payout always balances.
+		return decision.Decision{
+			ID:             req.ID,
+			Segment:        req.Segment,
+			AmountAfterTax: req.AmountAfterTax,
+			Payout:         req.AmountAfterTax,
+			Reason: decision.Reason{
+				Fallback:  true,
+				Protected: true,
+				Note:      string(decision.ReasonUnknownSegment),
+			},
+		}
+	}
+	return decision.Fallback(req, seg, decision.ReasonTimeout)
+}
+
+func (s *Server) logEngineErr(in decideRequest, err error) {
+	if err != nil {
+		// Not returned to the caller: Decide already produced a safe decision.
+		s.log.Warn("decision fell back", "segment", in.Segment, "id", in.ID, "err", err)
+	}
 }
 
 func (in decideRequest) validate() error {
@@ -307,6 +420,10 @@ func contributions(r decision.Reason) []auditlog.SignalContribution {
 	return out
 }
 
+// decodeJSON reads a bounded, strict JSON body. DisallowUnknownFields turns a
+// misspelled amount field into a 400 instead of a silently defaulted zero,
+// which on a money API is the difference between a rejected request and a
+// wrong payout.
 func decodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBody))
 	dec.DisallowUnknownFields()
