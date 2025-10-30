@@ -1,0 +1,14 @@
+# .gitignore
+
+bin/
+dist/
+*.exe
+*.out
+coverage.*
+.idea/
+.vscode/
+
+# Real segment config is operational data and is not committed. Only the
+# example lives in the repo; deployments mount their own.
+config/segments.json
+config/*.local.json
